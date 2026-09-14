@@ -27,6 +27,36 @@ fn all_named_tools_have_valid_defaults_and_pack_configuration() {
         let id = t["id"].as_str().unwrap();
         assert!(!id.starts_with("native-"));
         let schema = &t["parameter_schema"];
+        let image_generation = t["task_types"].as_array().unwrap().iter().any(|task| {
+            [
+                "text-to-image",
+                "image-to-image",
+                "inpaint-image",
+                "outpaint-image",
+            ]
+            .iter()
+            .any(|kind| task == kind)
+        });
+        let width = &schema["properties"]["width"];
+        assert_eq!(width["maximum"], json!(4096.0));
+        assert_eq!(width["x-step"], json!(64));
+        assert_eq!(width["x-paired-with"], json!("height"));
+        if image_generation {
+            assert_eq!(
+                width["x-resolution-slider-max-pixels"],
+                json!(4194304),
+                "{id}"
+            );
+            for (w, h) in [(3136, 1344), (4096, 2048)] {
+                catalog::validate(width, &json!(w), "width").unwrap();
+                catalog::validate(&schema["properties"]["height"], &json!(h), "height").unwrap();
+            }
+        } else {
+            assert!(
+                width.get("x-resolution-slider-max-pixels").is_none(),
+                "{id}"
+            );
+        }
         for (name, field) in schema["properties"].as_object().unwrap() {
             if let Some(default) = field.get("default") {
                 // Required source images deliberately have no usable empty default.

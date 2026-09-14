@@ -199,8 +199,17 @@ fn descriptor(profile: &Profile, mode: &str, catalog: &MetadataOverride) -> Valu
     for key in ["width", "height"] {
         let mut schema = number(d[key].clone(), 64.0, 4096.0, true);
         schema["multipleOf"] = json!(64);
+        schema["x-step"] = json!(64);
         schema["x-control"] = json!("resolution");
         schema["x-resolution-role"] = json!(key);
+        schema["x-paired-with"] = json!(if key == "width" { "height" } else { "width" });
+        if key == "width"
+            && !profile.video
+            && mode != "upscale"
+            && profile.spec["restoration"] != true
+        {
+            schema["x-resolution-slider-max-pixels"] = json!(4 * 1024 * 1024);
+        }
         props.insert(key.into(), schema);
     }
     props.insert("seed".into(),json!({"type":"integer","minimum":0,"maximum":4294967295u64,"default":0,"x-control":"seed"}));
