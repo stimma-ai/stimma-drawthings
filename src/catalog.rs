@@ -162,6 +162,14 @@ pub fn profiles(catalog: &MetadataOverride) -> Vec<Profile> {
         .collect()
 }
 
+/// The outpaint-image task type's required inputs, in percent.
+pub const OUTPAINT_EXPAND_FIELDS: [&str; 4] = [
+    "expand_top_pct",
+    "expand_bottom_pct",
+    "expand_left_pct",
+    "expand_right_pct",
+];
+
 fn number(default: Value, min: f64, max: f64, integer: bool) -> Value {
     json!({"type":if integer{"integer"}else{"number"},"default":default,"minimum":min,"maximum":max,"x-control":"slider"})
 }
@@ -263,7 +271,7 @@ fn descriptor(profile: &Profile, mode: &str, catalog: &MetadataOverride) -> Valu
             .remove("default");
     }
     if mode == "inpaint" {
-        required.extend(["input_images", "mask"]);
+        required.push("mask");
         props.insert("mask".into(),json!({"type":"string","description":"White pixels regenerate; black pixels preserve the source.","x-control":"mask_editor","x-source-field":"input_images","x-mask-format":"white-black"}));
         props.insert("mask_grow".into(), number(json!(0), 0.0, 256.0, true));
         props.insert(
@@ -277,15 +285,12 @@ fn descriptor(profile: &Profile, mode: &str, catalog: &MetadataOverride) -> Valu
         );
     }
     if mode == "outpaint" {
-        required.push("input_images");
-        for key in [
-            "outpaint_left",
-            "outpaint_right",
-            "outpaint_top",
-            "outpaint_bottom",
-        ] {
-            let mut s = number(json!(128), 0.0, 2048.0, true);
-            s["multipleOf"] = json!(64);
+        // Stimma's outpaint-image contract: growth per edge as a percent of the
+        // source's corresponding axis (top/bottom of height, left/right of
+        // width), all defaulting to 0. Generation turns them into pixels.
+        for key in OUTPAINT_EXPAND_FIELDS {
+            let mut s = number(json!(0), 0.0, 100.0, true);
+            s["x-format"] = json!("percent");
             props.insert(key.into(), s);
         }
     }
@@ -448,6 +453,10 @@ fn descriptor(profile: &Profile, mode: &str, catalog: &MetadataOverride) -> Valu
                 "negative_prompt",
                 "input_images",
                 "mask",
+                "expand_top_pct",
+                "expand_bottom_pct",
+                "expand_left_pct",
+                "expand_right_pct",
                 "width",
                 "height",
                 "duration",
@@ -461,6 +470,10 @@ fn descriptor(profile: &Profile, mode: &str, catalog: &MetadataOverride) -> Valu
     let main: Vec<_> = [
         "input_images",
         "mask",
+        "expand_top_pct",
+        "expand_bottom_pct",
+        "expand_left_pct",
+        "expand_right_pct",
         "prompt",
         "negative_prompt",
         "width",

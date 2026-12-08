@@ -26,6 +26,13 @@ fn all_named_tools_have_valid_defaults_and_pack_configuration() {
     for t in tools {
         let id = t["id"].as_str().unwrap();
         assert!(!id.starts_with("native-"));
+        let required = t["parameter_schema"]["required"].as_array().unwrap();
+        let unique: std::collections::HashSet<_> = required.iter().collect();
+        assert_eq!(
+            unique.len(),
+            required.len(),
+            "{id} repeats a required field"
+        );
         let schema = &t["parameter_schema"];
         let image_generation = t["task_types"].as_array().unwrap().iter().any(|task| {
             [
@@ -220,4 +227,157 @@ fn embedded_models_and_expert_dependencies_have_pinned_checksums() {
             assert_eq!(hash.len(), 64, "{file}");
         }
     }
+}
+#[test]
+fn outpaint_tools_satisfy_stimma_outpaint_image_contract() {
+    // Mirrors Stimma's TASK_SCHEMA_REQUIREMENTS["outpaint-image"]: a tool that
+    // declares the task must expose these inputs, or the host rejects it.
+    let required_input = [
+        "input_images",
+        "expand_top_pct",
+        "expand_bottom_pct",
+        "expand_left_pct",
+        "expand_right_pct",
+    ];
+    let meta = metadata();
+    let descriptors = catalog::descriptors(&meta);
+    let outpaint: Vec<_> = descriptors["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| {
+            t["task_types"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("outpaint-image"))
+        })
+        .collect();
+    let ids: Vec<_> = outpaint.iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"flux2-klein-9b-outpaint"), "{ids:?}");
+    assert!(ids.contains(&"sdxl-outpaint"), "{ids:?}");
+    for t in outpaint {
+        let id = t["id"].as_str().unwrap();
+        let props = t["parameter_schema"]["properties"].as_object().unwrap();
+        for field in required_input {
+            assert!(props.contains_key(field), "{id} lacks {field}");
+        }
+        assert!(t["output_schema"]["properties"].get("assets").is_some());
+        for field in catalog::OUTPAINT_EXPAND_FIELDS {
+            let s = &props[field];
+            assert_eq!(s["default"], json!(0), "{id} {field}");
+            assert_eq!(s["minimum"], json!(0.0), "{id} {field}");
+            assert_eq!(s["maximum"], json!(100.0), "{id} {field}");
+            assert_eq!(s["x-format"], json!("percent"), "{id} {field}");
+            catalog::validate(s, &json!(25), field).unwrap();
+            // Shown with the prompt, not tucked under Advanced.
+            assert!(t["layout"][0]["params"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"name": field})));
+        }
+        assert!(!props.keys().any(|k| k.starts_with("outpaint_")), "{id}");
+        let params =
+            json!({"prompt":"test","input_images":["a"],"expand_left_pct":25,"expand_top_pct":10});
+        catalog::prepare(id, &params, &meta).unwrap();
+    }
+}
+#[test]
+fn outpaint_plan_returns_the_exact_frame_the_host_expects() {
+    use generation::outpaint_plan;
+    // 10% right of 1024x1024: the host expects 1126x1024, not a 64-aligned 1152.
+    let p = json!({"expand_right_pct":10});
+    let plan = outpaint_plan(&p, 1024, 1024, 1024, 1024).unwrap();
+    assert_eq!((plan.frame_width, plan.frame_height), (1126, 1024));
+    assert_eq!((plan.left, plan.top), (0, 0));
+    assert_eq!((plan.gen_width % 64, plan.gen_height % 64), (0, 0));
+    // Geometry comes from the source, not the tool's 1024x1024 size inputs.
+    let p = json!({"expand_right_pct":25});
+    let plan = outpaint_plan(&p, 1536, 768, 1024, 1024).unwrap();
+    assert_eq!((plan.frame_width, plan.frame_height), (1920, 768));
+    // Truncation matches the app: 7% of 333 is 23.31 -> 23.
+    let p = json!({"expand_left_pct":7,"expand_top_pct":50,"expand_bottom_pct":1});
+    let plan = outpaint_plan(&p, 333, 250, 1024, 1024).unwrap();
+    assert_eq!(
+        (plan.frame_width, plan.frame_height, plan.left, plan.top),
+        (356, 377, 23, 125)
+    );
+    assert!(plan.gen_width <= 4096 && plan.gen_height <= 4096);
+    // A thin margin survives rounding to a small 64-aligned canvas.
+    let thin = outpaint_plan(&json!({"expand_top_pct":1}), 1200, 150, 256, 256).unwrap();
+    assert_eq!((thin.gen_width, thin.gen_height), (704, 64));
+    let (_, mask) = thin.canvas(&image::RgbaImage::new(1200, 150));
+    assert!((0..8).all(|y| mask.get_pixel(300, y).0 == [255]));
+    assert_eq!(mask.get_pixel(300, 8).0, [0]);
+    assert_eq!(mask.get_pixel(300, 63).0, [0]);
+    // Transparency in the source survives the paste back.
+    let clear = image::RgbaImage::new(1200, 150);
+    let gen = image::RgbaImage::from_pixel(704, 64, image::Rgba([0, 0, 255, 255]));
+    let mut png = std::io::Cursor::new(vec![]);
+    gen.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let out = image::load_from_memory(&thin.finish(&png.into_inner(), &clear).unwrap())
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(out.dimensions(), (1200, 151));
+    assert_eq!(out.get_pixel(600, 0).0[3], 255);
+    assert_eq!(out.get_pixel(600, 1).0, [0, 0, 0, 0]);
+    // Seams line up: a canvas painted by region (top margin red, source rows
+    // green, right margin blue) maps back region for region, even when a thin
+    // margin was padded to 8 pixels on the canvas.
+    let p = json!({"expand_top_pct":1,"expand_right_pct":50});
+    let seam = outpaint_plan(&p, 1200, 150, 256, 256).unwrap();
+    let (_, mask) = seam.canvas(&image::RgbaImage::new(1200, 150));
+    let (gw, gh) = (seam.gen_width, seam.gen_height);
+    let top_rows = (0..gh)
+        .take_while(|&y| mask.get_pixel(0, y).0 == [255])
+        .count() as u32;
+    let src_cols = (0..gw)
+        .take_while(|&x| mask.get_pixel(x, gh - 1).0 == [0])
+        .count() as u32;
+    assert_eq!(top_rows, 8);
+    let painted = image::RgbaImage::from_fn(gw, gh, |x, y| {
+        if y < top_rows {
+            image::Rgba([255, 0, 0, 255])
+        } else if x < src_cols {
+            image::Rgba([0, 255, 0, 255])
+        } else {
+            image::Rgba([0, 0, 255, 255])
+        }
+    });
+    let mut png = std::io::Cursor::new(vec![]);
+    painted.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let clear = image::RgbaImage::new(1200, 150);
+    let out = image::load_from_memory(&seam.finish(&png.into_inner(), &clear).unwrap())
+        .unwrap()
+        .to_rgba8();
+    assert_eq!((seam.left, seam.top), (0, 1));
+    assert_eq!(out.dimensions(), (1800, 151));
+    assert_eq!(out.get_pixel(1500, 0).0, [255, 0, 0, 255]);
+    for y in [1, 2, 80, 150] {
+        assert_eq!(out.get_pixel(1200, y).0, [0, 0, 255, 255], "row {y}");
+    }
+    assert_eq!(out.get_pixel(1199, 1).0, [0, 0, 0, 0]);
+    // An expansion too small to add a pixel is not an outpaint.
+    assert!(outpaint_plan(&json!({"expand_left_pct":1}), 50, 50, 1024, 1024).is_err());
+    assert!(outpaint_plan(&json!({}), 1024, 768, 1024, 1024).is_err());
+
+    // The finished image is the frame, with the source restored at its offset.
+    let source = image::RgbaImage::from_pixel(333, 250, image::Rgba([200, 10, 10, 255]));
+    let (canvas, mask) = plan.canvas(&source);
+    assert_eq!(canvas.dimensions(), (plan.gen_width, plan.gen_height));
+    assert_eq!(mask.dimensions(), canvas.dimensions());
+    assert_eq!(mask.get_pixel(0, 0).0, [255]);
+    let generated =
+        image::RgbImage::from_pixel(plan.gen_width, plan.gen_height, image::Rgb([0, 0, 255]));
+    let mut png = std::io::Cursor::new(vec![]);
+    generated
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let out = plan.finish(&png.into_inner(), &source).unwrap();
+    let out = image::load_from_memory(&out).unwrap().to_rgb8();
+    assert_eq!(out.dimensions(), (356, 377));
+    assert_eq!(out.get_pixel(23, 125).0, [200, 10, 10]);
+    assert_eq!(out.get_pixel(355, 374).0, [200, 10, 10]);
+    assert_eq!(out.get_pixel(0, 0).0, [0, 0, 255]);
+    assert_eq!(out.get_pixel(355, 375).0, [0, 0, 255]);
+    assert_eq!(out.get_pixel(22, 125).0, [0, 0, 255]);
 }

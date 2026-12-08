@@ -178,40 +178,34 @@ pub async fn execute(
         r#override: Some(catalog.clone()),
         ..Default::default()
     };
+    // Outpaint geometry comes from the decoded source, not the tool's size
+    // inputs: the host expects back exactly the source grown by the requested
+    // percentages. Width/height only set the pixel budget Draw Things works at.
+    let mut outpaint: Option<(OutpaintPlan, image::RgbaImage)> = None;
+    if mode == "outpaint" {
+        let id = input_ids.first().context("Outpaint needs an input image")?;
+        let path = media::asset(assets, id).await?;
+        // Keep alpha: the final paste restores the source exactly, transparency
+        // included. Only the engine input drops to RGB.
+        let source = tokio::task::spawn_blocking(move || -> Result<image::RgbaImage> {
+            Ok(media::load(&path)?.to_rgba8())
+        })
+        .await??;
+        let plan = outpaint_plan(&p, source.width(), source.height(), width, height)?;
+        p["width"] = json!(plan.gen_width);
+        p["height"] = json!(plan.gen_height);
+        outpaint = Some((plan, source));
+    }
+    let (width, height) = (
+        p["width"].as_u64().unwrap() as u32,
+        p["height"].as_u64().unwrap() as u32,
+    );
     for (i, id) in input_ids.iter().enumerate() {
         let mut image = media::input(assets, id, width, height).await?;
-        if mode == "outpaint" {
-            let margins: Vec<u32> = [
-                "outpaint_left",
-                "outpaint_right",
-                "outpaint_top",
-                "outpaint_bottom",
-            ]
-            .iter()
-            .map(|k| p[k].as_u64().unwrap_or(0) as u32)
-            .collect();
-            let (w, h) = (
-                width + margins[0] + margins[1],
-                height + margins[2] + margins[3],
-            );
-            ensure!(
-                w <= 4096 && h <= 4096,
-                "Outpaint canvas exceeds 4096 pixels"
-            );
-            ensure!(w > width || h > height, "Outpaint needs a nonzero margin");
-            let mut canvas = image::RgbImage::new(w, h);
-            image::imageops::replace(&mut canvas, &image, margins[0] as i64, margins[2] as i64);
-            image = canvas;
-            let mut mask = image::GrayImage::from_pixel(w, h, image::Luma([255]));
-            image::imageops::replace(
-                &mut mask,
-                &image::GrayImage::new(width, height),
-                margins[0] as i64,
-                margins[2] as i64,
-            );
+        if let (0, Some((plan, source))) = (i, &outpaint) {
+            let (canvas, mask) = plan.canvas(source);
             request.mask = Some(content(&mut request, tensor::encode_mask(&mask, false)));
-            p["width"] = json!(w);
-            p["height"] = json!(h);
+            image = canvas;
         }
         let encoded = content(&mut request, tensor::encode_image(&image));
         if i == 0 {
@@ -446,6 +440,14 @@ pub async fn execute(
                     frame_count += 1;
                     ensure!(frame_count <= 201, "Engine returned too many video frames");
                 } else {
+                    let png = match &outpaint {
+                        Some((plan, source)) => {
+                            let (plan, source) = (plan.clone(), source.clone());
+                            tokio::task::spawn_blocking(move || plan.finish(&png, &source))
+                                .await??
+                        }
+                        None => png,
+                    };
                     let id = format!("{}.png", uuid::Uuid::new_v4());
                     tokio::fs::write(assets.join(&id), png).await?;
                     output.push(json!({"asset_id":id,"type":"image","role":"primary"}));
@@ -491,4 +493,216 @@ pub async fn execute(
     Ok(
         json!({"request_id":progress.id,"success":true,"output":{"assets":output},"metadata":{"actual_seed":seed,"generation_time":start.elapsed().as_secs_f64()}}),
     )
+}
+
+/// Where an outpaint request puts the source, at the requested size and at
+/// the size Draw Things generates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutpaintPlan {
+    pub source_width: u32,
+    pub source_height: u32,
+    /// The grown frame the host expects back, and the source's offset in it.
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub left: u32,
+    pub top: u32,
+    /// The 64-aligned canvas Draw Things generates on.
+    pub gen_width: u32,
+    pub gen_height: u32,
+}
+
+/// Plan an outpaint from the source's own dimensions.
+///
+/// Each edge grows by `axis * percent / 100`, truncated: the app's Extend
+/// Canvas step, the cloud planner and the ComfyUI padding node all use this
+/// exact rule, and the host rejects a result of any other size. Draw Things
+/// generates in 64-pixel units near the tool's width x height budget, so the
+/// frame is scaled onto such a canvas and the result is scaled back.
+pub fn outpaint_plan(
+    p: &Value,
+    source_width: u32,
+    source_height: u32,
+    budget_width: u32,
+    budget_height: u32,
+) -> Result<OutpaintPlan> {
+    let px = |axis: u32, key: &str| {
+        let pct = p[key].as_f64().unwrap_or(0.0).clamp(0.0, 100.0).floor() as u64;
+        (axis as u64 * pct / 100) as u32
+    };
+    let (left, right) = (
+        px(source_width, "expand_left_pct"),
+        px(source_width, "expand_right_pct"),
+    );
+    let (top, bottom) = (
+        px(source_height, "expand_top_pct"),
+        px(source_height, "expand_bottom_pct"),
+    );
+    ensure!(
+        left + right + top + bottom > 0,
+        "Outpaint needs at least one edge to grow"
+    );
+    let (frame_width, frame_height) = (source_width + left + right, source_height + top + bottom);
+    let scale = ((budget_width as f64 * budget_height as f64)
+        / (frame_width as f64 * frame_height as f64))
+        .sqrt();
+    let align = |v: u32| {
+        let units = (v as f64 * scale / 64.0).round().clamp(1.0, 64.0) as u32;
+        units * 64
+    };
+    Ok(OutpaintPlan {
+        source_width,
+        source_height,
+        frame_width,
+        frame_height,
+        left,
+        top,
+        gen_width: align(frame_width),
+        gen_height: align(frame_height),
+    })
+}
+
+impl OutpaintPlan {
+    /// The source's rectangle on the generation canvas: (x, y, w, h).
+    ///
+    /// Each edge that grows keeps at least one latent cell (8 pixels) of canvas,
+    /// so rounding to 64-pixel units can never shrink a requested margin away.
+    fn source_on_canvas(&self) -> (u32, u32, u32, u32) {
+        const MIN_MARGIN: u32 = 8;
+        let fit = |frame: u32, gen: u32, before: u32, source: u32| {
+            let s = gen as f64 / frame as f64;
+            let after = frame - before - source;
+            let lead = |m: u32| {
+                if m == 0 {
+                    0
+                } else {
+                    ((m as f64 * s).round() as u32).max(MIN_MARGIN)
+                }
+            };
+            let (b, a) = (lead(before), lead(after));
+            let inner = gen.saturating_sub(b + a).max(1);
+            (b.min(gen - 1), inner)
+        };
+        let (x, w) = fit(
+            self.frame_width,
+            self.gen_width,
+            self.left,
+            self.source_width,
+        );
+        let (y, h) = fit(
+            self.frame_height,
+            self.gen_height,
+            self.top,
+            self.source_height,
+        );
+        (x, y, w, h)
+    }
+
+    /// The generation canvas with the source placed, and its mask: white where
+    /// Draw Things invents pixels, black over the source.
+    pub fn canvas(&self, source: &image::RgbaImage) -> (image::RgbImage, image::GrayImage) {
+        let (x, y, w, h) = self.source_on_canvas();
+        let rgb = image::DynamicImage::ImageRgba8(source.clone()).to_rgb8();
+        let placed = image::imageops::resize(&rgb, w, h, image::imageops::FilterType::Lanczos3);
+        let mut canvas = image::RgbImage::new(self.gen_width, self.gen_height);
+        image::imageops::replace(&mut canvas, &placed, x as i64, y as i64);
+        let mut mask =
+            image::GrayImage::from_pixel(self.gen_width, self.gen_height, image::Luma([255]));
+        image::imageops::replace(&mut mask, &image::GrayImage::new(w, h), x as i64, y as i64);
+        (canvas, mask)
+    }
+
+    /// Scale a generated PNG back to the requested frame and restore the
+    /// original source pixels at their offset.
+    pub fn finish(&self, png: &[u8], source: &image::RgbaImage) -> Result<Vec<u8>> {
+        let generated = image::load_from_memory(png)?.to_rgba8();
+        // Map margins and source back separately, along the same split the
+        // mask used, so a seam on the canvas lands on the seam in the frame.
+        let (x, y, w, h) = self.source_on_canvas();
+        let (gw, gh) = generated.dimensions();
+        let kx = gw as f64 / self.gen_width as f64;
+        let ky = gh as f64 / self.gen_height as f64;
+        let cols = axis_map(
+            [
+                0,
+                self.left,
+                self.left + self.source_width,
+                self.frame_width,
+            ],
+            [0.0, x as f64 * kx, (x + w) as f64 * kx, gw as f64],
+        );
+        let rows = axis_map(
+            [
+                0,
+                self.top,
+                self.top + self.source_height,
+                self.frame_height,
+            ],
+            [0.0, y as f64 * ky, (y + h) as f64 * ky, gh as f64],
+        );
+        let mut frame = image::RgbaImage::new(self.frame_width, self.frame_height);
+        for (oy, &(gy, y0, y1)) in rows.iter().enumerate() {
+            for (ox, &(gx, x0, x1)) in cols.iter().enumerate() {
+                frame.put_pixel(
+                    ox as u32,
+                    oy as u32,
+                    bilinear(&generated, gx, gy, (x0, x1), (y0, y1)),
+                );
+            }
+        }
+        image::imageops::replace(&mut frame, source, self.left as i64, self.top as i64);
+        let mut out = std::io::Cursor::new(vec![]);
+        frame.write_to(&mut out, image::ImageFormat::Png)?;
+        Ok(out.into_inner())
+    }
+}
+
+/// For each output pixel along one axis, its sample position on the generated
+/// image and the generated span it may read from. Three segments (before the
+/// source, the source, after it) each scale on their own.
+fn axis_map(out: [u32; 4], gen: [f64; 4]) -> Vec<(f64, u32, u32)> {
+    let mut map = Vec::with_capacity(out[3] as usize);
+    for seg in 0..3 {
+        let (o0, o1) = (out[seg], out[seg + 1]);
+        if o1 <= o0 {
+            continue;
+        }
+        let (g0, g1) = (gen[seg], gen[seg + 1].max(gen[seg] + 1.0));
+        let scale = (g1 - g0) / (o1 - o0) as f64;
+        let (lo, hi) = (g0.floor() as u32, (g1.ceil() as u32).max(g0 as u32 + 1) - 1);
+        for o in o0..o1 {
+            let g = g0 + ((o - o0) as f64 + 0.5) * scale - 0.5;
+            map.push((g.clamp(lo as f64, hi as f64), lo, hi));
+        }
+    }
+    map
+}
+
+/// Bilinear sample clamped to one segment, so nothing bleeds across a seam.
+fn bilinear(
+    img: &image::RgbaImage,
+    x: f64,
+    y: f64,
+    (x0, x1): (u32, u32),
+    (y0, y1): (u32, u32),
+) -> image::Rgba<u8> {
+    let (w, h) = img.dimensions();
+    let (x1, y1) = (x1.min(w - 1), y1.min(h - 1));
+    let (x0, y0) = (x0.min(x1), y0.min(y1));
+    let (xa, ya) = (
+        (x.floor() as u32).clamp(x0, x1),
+        (y.floor() as u32).clamp(y0, y1),
+    );
+    let (xb, yb) = ((xa + 1).min(x1), (ya + 1).min(y1));
+    let (fx, fy) = (
+        (x - xa as f64).clamp(0.0, 1.0),
+        (y - ya as f64).clamp(0.0, 1.0),
+    );
+    let mut px = [0u8; 4];
+    for (c, out) in px.iter_mut().enumerate() {
+        let at = |x: u32, y: u32| img.get_pixel(x, y).0[c] as f64;
+        let top = at(xa, ya) * (1.0 - fx) + at(xb, ya) * fx;
+        let bottom = at(xa, yb) * (1.0 - fx) + at(xb, yb) * fx;
+        *out = (top * (1.0 - fy) + bottom * fy).round() as u8;
+    }
+    image::Rgba(px)
 }

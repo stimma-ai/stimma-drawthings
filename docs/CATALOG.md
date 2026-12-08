@@ -41,8 +41,11 @@ unrelated profile. The known-failing Klein 9B i8x variant remains excluded.
 
 Dimensions are pixels in multiples of 64. `guidance` is CFG; FLUX Dev uses
 `guidance_embed` with CFG fixed at 1. `strength` is the image-to-image denoising
-fraction where offered. Mask expansion/feathering and outpaint margins use pixels,
-not ComfyUI's percentage/context controls. LoRAs use `path` and `weight`; choices
+fraction where offered. Mask expansion/feathering use pixels. Outpaint tools take
+Stimma's `outpaint-image` inputs, `expand_{top,bottom,left,right}_pct`, as a percent
+of the source's matching axis, truncated to pixels. The result is exactly that
+grown frame with the source's own pixels in place; width and height only set the
+pixel budget the canvas is generated at. LoRAs use `path` and `weight`; choices
 are filtered by the engine's model-version identifier. That filtering does not
 prove every LoRA is compatible with every derivative in the same architecture.
 

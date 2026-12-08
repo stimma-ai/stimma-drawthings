@@ -23,7 +23,7 @@ type Replies<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 fn catalog() -> proto::MetadataOverride {
     proto::MetadataOverride {
-        models:serde_json::to_vec(&json!([{"name":"Z Image Turbo Test","version":"z_image","file":"z_image_turbo_test.ckpt","stp_installed":true}])).unwrap(),
+        models:serde_json::to_vec(&json!([{"name":"Z Image Turbo Test","version":"z_image","file":"z_image_turbo_test.ckpt","stp_installed":true},{"name":"SDXL Test","version":"sdxl_base_v0.9","file":"sd_xl_base_1.0_q6p_q8p.ckpt","stp_installed":true}])).unwrap(),
         loras:b"[]".to_vec(),control_nets:b"[]".to_vec(),upscalers:b"[]".to_vec(),textual_inversions:b"[]".to_vec()
     }
 }
@@ -201,6 +201,62 @@ async fn real_stp_cli_discovers_and_generates_png() {
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(response.to_string().contains("actual_seed"));
     assert_eq!(requests.lock().unwrap()[0].prompt, "green square");
+    server.abort();
+}
+
+#[tokio::test]
+async fn outpaint_returns_the_source_grown_by_the_requested_percent() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = Mock::default();
+    let requests = service.requests.clone();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(
+                ImageGenerationServiceServer::new(service).max_decoding_message_size(64 << 20),
+            )
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let provider = format!(
+        "'{}' --offline --state-path '{}' --endpoint http://127.0.0.1:{port}",
+        env!("CARGO_BIN_EXE_stimma-drawthings"),
+        dir.path().display()
+    );
+    let source = dir.path().join("source.png");
+    image::RgbImage::from_pixel(300, 200, image::Rgb([200, 10, 10]))
+        .save(&source)
+        .unwrap();
+    let file = dir.path().join("result.png");
+    let output = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new("stp")
+            .args(["--exec", &provider, "run", "sdxl-outpaint", "sky"])
+            .arg("--input_images")
+            .arg(&source)
+            .args(["--expand_right_pct", "25", "--expand_top_pct", "10"])
+            .args(["--seed", "7", "--json", "-o"])
+            .arg(&file)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .expect("stp CLI is required for this integration test");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // 300x200 grown 25% right and 10% up is exactly 375x220, source at (0, 20),
+    // whatever size Draw Things generated at.
+    let image = image::open(&file).unwrap().to_rgb8();
+    assert_eq!(image.dimensions(), (375, 220));
+    assert_eq!(image.get_pixel(0, 20).0, [200, 10, 10]);
+    assert_eq!(image.get_pixel(299, 219).0, [200, 10, 10]);
+    assert_eq!(image.get_pixel(0, 0).0, [0, 255, 0]);
+    assert_eq!(image.get_pixel(374, 219).0, [0, 255, 0]);
+    let request = requests.lock().unwrap()[0].clone();
+    assert!(request.mask.is_some() && request.image.is_some());
     server.abort();
 }
 
