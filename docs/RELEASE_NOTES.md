@@ -1,3 +1,5 @@
-Image-generation tools now advertise a normal 4 MP size slider separately from their 4096-pixel width and height limits. Hosts supporting the new resolution hint can keep the slider compact while allowing larger custom dimensions.
+Outpaint tools now take Stimma's `outpaint-image` inputs: `expand_top_pct`, `expand_bottom_pct`, `expand_left_pct` and `expand_right_pct`, each a percent of the source's matching axis. Stimma no longer rejects `flux2-klein-9b-outpaint` and `sdxl-outpaint` at load.
 
-Resolution descriptors also expose the 64-pixel step and paired dimensions to the shared picker. Video and upscale tools retain their existing size controls.
+The result is exactly the source grown by those percentages, with the source's own pixels, transparency included, left in place. Width and height set the pixel budget the canvas is generated at.
+
+Inpaint and outpaint schemas no longer list `input_images` twice in `required`, which strict JSON Schema hosts rejected.
